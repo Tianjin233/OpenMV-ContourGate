@@ -1,11 +1,39 @@
-# OpenMV ContourGate
+# ContourGate · OpenMV H7 Plus
 
-OpenMV 上的轻量级轮廓跟踪与相对深度估计示例，包含时序滤波和串口遥测输出。
+固定单目相机下的运动轮廓追踪与相对三维轨迹。硬件验证使用 STM32H743、OV5640、OpenMV 4.8.1 和 QVGA 灰度图。板端可独立工作，桌面端提供视频回放、区域选择、人工标定、旋转视图和 CSV 记录。
 
-## 使用
+![合成画面下的工作台](docs/studio.png)
 
-将 `main.py`、`contour_gate_runtime.py` 和 `contour_gate_weights.py` 部署到 OpenMV 项目目录后运行。
+## 开始使用
+
+1. 板端独立运行时，将根目录的 `main.py`、`geometry.py`、`contour_gate_runtime.py` 和 `contour_gate_weights.py` 放到板卡根目录。固定相机，前两秒保持背景为空，然后让单个目标入镜。通过 OpenMV 调试通道读取 `CG3D` JSON。
+2. Windows 版可直接打开解压目录内的 `OpenMV3DStudio.exe`。源码运行需要 Python 3.11、Tk、`python -m pip install -r requirements.txt` 和 `python openmv3d_app.py`。如需打包，安装 PyInstaller 6.16 后执行 `python -m PyInstaller OpenMV3DStudio.spec`。
+3. 先释放 OpenMV IDE 对串口的占用，选择设备并连接。桌面预览会临时加载 `openmv/main.py`，在电脑上处理图像。断开时会尝试恢复板载主程序。桌面端与板端共享几何算法和门控权重，轮廓提取实现各自适配平台。
+4. 在预览图上拖框可限定搜索区域，点“全画幅”取消。小目标模式降低面积门槛和差分阈值。水平轨道、近斜面、远斜面是原实验构图的预设，仅适用于机位一致的素材。切换模式会重建背景，回放时可先选好模式再打开视频。
+5. 轨迹图支持拖动、滚轮缩放和双击复位。X 向右，Y 向上，Z 沿光轴向前。触边和丢失时暂停输出。录制保留原始灰度视频和带时间戳的 CSV。标定、重置背景或切换来源前请先导出需要保留的轨迹。
+
+## 标定与尺度
+
+![内参和尺度对话框](docs/calibration.png)
+
+WT OpenMV 说明书第 3 页给出的标称水平与垂直视场角分别为 70.8°、55.6°。初值为 fx 225.142、fy 227.600、cx 159.5、cy 119.5，单位为 QVGA 像素。初始畸变系数设为零。使用不同镜头、裁切或视场时请重新标定。其他相机拍摄的视频只能作为跟踪诊断，除非另行输入对应内参。
+
+- 点击“标定与尺度”可键入焦距、主点、径向 k1/k2 和切向 p1/p2。也可打印 [A4 棋盘格](docs/board.svg)，固定在平面上。保持整块棋盘入镜，覆盖中心与边缘，在两个方向倾斜，逐次采集至少 8 个视图。点击“计算内参”，检查重投影 RMS 后应用。重复视图、姿态不足或 RMS 大于 1 px 时请重新采集。计算完成后移走棋盘并重建背景。
+- 默认每条轨迹首次完整锁定时 Z 为 1。已知目标正面高度时，在标定窗口勾选米制选项并输入实际高度。或将同一目标放在已知轴向距离，完整锁定后点击“已知距离标定”，输入点击时的 Z。输入期间保持目标静止。更换目标、姿态或镜头后重新定标。
+- 内参保存在本地 `camera_qvga.json`。每次启动默认相对坐标。要沿用米制尺度请再次明确勾选。导出板端脚本会将当前窗口的内参、尺度、差分阈值及现有权重打包至一个独立脚本，复制为板卡的 main.py 即可。桌面区域与小目标面积条件仅用于桌面端。
+- 物体大幅俯仰、遮挡、形变、背景干扰和镜头移动会影响尺度。单目尺寸估计依赖已知物体和视角，重投影误差也不能代替独立的实物距离误差。
+
+## 设计与验证
+
+参考 NewRe 中 MonoIA 的内参建模、VGGT 的几何和跟踪联合表示，以及 MonoSAOD 的可靠性筛选思路。OVMono3D 作为单目检测架构对照。实现使用本项目的轮廓前端和 161 参数时序网络，无外部大模型和在线推理依赖。研究背景见 [MonoIA](https://arxiv.org/abs/2603.27059)、[VGGT](https://arxiv.org/abs/2503.11651)、[MonoSAOD](https://arxiv.org/abs/2604.01646) 与 [OVMono3D](https://arxiv.org/abs/2411.16833)。
+
+每帧只在质心及四个跨度端点逆解镜头畸变。用首个完整轮廓的归一化高度、外接框长边和前景面积平方根作参考，分别估计相对放大率。高度偏离长边变化时降低其权重。面积与长边不一致时同步压低面积权重和输入网络的可靠性。融合尺度的倒数给出深度变化，时序网络决定更新量。网络不输出类别。轴对齐长边仍随姿态变化。
+
+- `python -m unittest test_system test_geometry` 检查追踪、遮挡、相机模型、标定、尺度变化和导出。运行 `python test_ui_integration.py` 检查桌面录制、回放和导出。
+- `python verify_board.py COM3` 在指定设备内存中做生成图案和实时采集测试，成功后保留新版相对坐标程序运行。请按实际设备修改串口号。
+- `python replay_check.py CACHE LABELS.csv OUTPUT.csv` 用原实验的 80 个按时间排序的灰度缓存和稀疏参考框复核桌面模式。按实验顺序选择预设，前 34 段水平、随后 17 段近斜面、余下远斜面。缓存和标签保留在实验工作区。
+- [本次验证记录](docs/validation.md) 分开列出实拍、生成图像和离线回放结果。
 
 ## 许可
 
-本项目采用 **PolyForm Noncommercial License 1.0.0**。允许个人学习、研究和非商业使用，禁止商业使用。完整条款见 [LICENSE](LICENSE)。
+项目采用 [PolyForm Noncommercial License 1.0.0](LICENSE)。第三方组件见 [THIRD_PARTY.md](THIRD_PARTY.md)。

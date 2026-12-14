@@ -1,4 +1,4 @@
-# Standalone OV5640 + ContourGate. Deploy this file as E:/main.py.
+# Standalone OV5640 + ContourGate. QVGA camera-frame tracking.
 # Relative camera coordinates by default. No servo output or host PC required.
 import sensor
 import time
@@ -8,10 +8,11 @@ try:
     import ujson as json
 except ImportError:
     import json
+from geometry import nominal, validate_camera, observe, ShapeScale
 from contour_gate_runtime import TemporalDepthFilter, MODEL_ID
 
 # Nominal lens HFOV from WT manual p3; NOT a calibrated camera matrix.
-HFOV_DEG = 70.8
+CAMERA = nominal()
 OBJECT_HEIGHT_M = 0.0  # Keep 0 for relative coordinates until calibrated.
 DIFFERENCE_THRESHOLD = 24
 TELEMETRY_INTERVAL_MS = 100
@@ -34,7 +35,8 @@ previous = sensor.alloc_extra_fb(WIDTH, HEIGHT, sensor.GRAYSCALE)
 background.replace(sensor.snapshot())
 previous.replace(background)
 background_mean = background.get_statistics().mean()
-focal = WIDTH / (2 * math.tan(HFOV_DEG * math.pi / 360))
+CAMERA = validate_camera(CAMERA)
+shape = ShapeScale()
 filt = TemporalDepthFilter()
 clock = time.clock()
 last_ticks = time.ticks_ms()
@@ -42,7 +44,7 @@ last_print = last_ticks
 current = None
 lost = 0
 track_id = 0
-reference_height = None
+shape.anchor = None
 vx, vy = 0.0, 0.0
 frame_number = 0
 idle_frames = 0
@@ -50,7 +52,7 @@ gc.collect()
 print('CG3D_READY ' + json.dumps({'model': MODEL_ID, 'parameters': 161,
     'sensor_id': sensor.get_id(), 'expected_ov5640_id': sensor.OV5640,
     'width': WIDTH, 'height': HEIGHT, 'unit': 'm' if OBJECT_HEIGHT_M > 0 else 'relative',
-    'heap_free': gc.mem_free(), 'hfov_deg_nominal': HFOV_DEG}))
+    'heap_free': gc.mem_free(), 'camera_qvga': CAMERA}))
 
 while True:
     clock.tick()
@@ -89,7 +91,7 @@ while True:
         background.replace(img)
         background_mean = img.get_statistics().mean()
         current = None
-        reference_height = None
+        shape.anchor = None
         lost = 0
         vx, vy = 0.0, 0.0
         filt.reset()
@@ -129,13 +131,13 @@ while True:
                 changed = True
                 track_id += 1
                 vx, vy = 0.0, 0.0
-                reference_height = chosen.h()
+                shape.anchor = None
                 filt.reset()
         if chosen is not None:
             b = chosen
             if current is not None and not changed:
-                vx = .65*vx + .35*(b.cx()-current[0])/dt
-                vy = .65*vy + .35*(b.cy()-current[1])/dt
+                vx = .65*vx + .35*(b.cx()-current[0])/(dt*(lost+1))
+                vy = .65*vy + .35*(b.cy()-current[1])/(dt*(lost+1))
             current = (b.cx(), b.cy(), b.w(), b.h(), b.pixels())
             lost = 0
             idle_frames = 0
@@ -147,12 +149,17 @@ while True:
                 filt.reset()
                 status = 'CLIPPED'
             else:
-                raw_depth = focal*OBJECT_HEIGHT_M/b.h() if OBJECT_HEIGHT_M > 0 else reference_height/b.h()
-                tick = time.ticks_us()
-                depth, gate = filt.update(raw_depth, dt, quality, b.h())
-                inference_us = time.ticks_diff(time.ticks_us(), tick)
-                xyz = ((b.cx()-WIDTH*.5)/focal*depth, -(b.cy()-HEIGHT*.5)/focal*depth, depth)
-                status = 'TRACKING'
+                try:
+                    obs = observe(CAMERA, b.cx(), b.cy(), b.w(), b.h(), b.pixels())
+                    raw_depth, quality = shape.update(obs, OBJECT_HEIGHT_M, quality)
+                    tick = time.ticks_us()
+                    depth, gate = filt.update(raw_depth, dt, quality, b.h())
+                    inference_us = time.ticks_diff(time.ticks_us(), tick)
+                    xyz = (obs[0]*depth, obs[1]*depth, depth)
+                    status = 'TRACKING'
+                except ValueError:
+                    status = 'GEOMETRY_INVALID'
+                    filt.reset()
             # Draw only after all detection/background operations have finished.
             img.draw_rectangle(box, color=255)
             img.draw_cross(b.cx(), b.cy(), color=255)

@@ -1,3 +1,13 @@
 __pycache__/
 *.pyc
 
+
+logs/
+build/
+dist/
+.venv/
+camera_qvga.json
+*.avi
+*.mp4
+*.npz
+*.zip
